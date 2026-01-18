@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>Sunbot – Duck Logic Game</title>
+    <style>
+        body {
+            margin: 0;
+            background: #b3ecff;
+            font-family: "Comic Sans MS", Arial, sans-serif;
+        }
+        #wrap {
+            display: flex;
+            gap: 20px;
+            padding: 20px;
+        }
+        canvas {
+            background: #eafff1;
+            border: 8px solid #4fc3a1;
+            border-radius: 16px;
+        }
+        #ui {
+            width: 300px;
+            background: #ffffff;
+            border-radius: 16px;
+            padding: 14px;
+            box-shadow: 0 6px 0 #4fc3a1;
+        }
+        h2 {
+            text-align: center;
+            margin: 6px 0;
+            color: #ff9800;
+        }
+        .timer {
+            font-weight: bold;
+            color: #2196f3;
+            margin-bottom: 10px;
+        }
+        .mission {
+            background: #fff3cd;
+            border-radius: 10px;
+            padding: 10px;
+            font-size: 14px;
+            margin-bottom: 10px;
+        }
+        #sequence {
+            min-height: 60px;
+            background: #e3f2fd;
+            border-radius: 10px;
+            padding: 8px;
+            font-size: 24px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+        button {
+            width: 100%;
+            padding: 10px;
+            margin-top: 8px;
+            border: none;
+            border-radius: 10px;
+            background: #ff9800;
+            color: #fff;
+            font-size: 14px;
+            cursor: pointer;
+        }
+        #overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.5);
+            display: none;
+            align-items: center;
+            justify-content: center;
+        }
+        #popup {
+            background: #fff;
+            padding: 20px;
+            border-radius: 18px;
+            width: 300px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+<div id="wrap">
+    <canvas id="game" width="960" height="960"></canvas>
+    <div id="ui">
+        <h2>🐤 SUNBOT</h2>
+        <div class="timer">⏱ <span id="time">0</span>s</div>
+        <div class="mission">Nhiệm vụ: Bé hãy thu thập 2 món quà 🎁 trong sân trường nhé.</div>
+        <label style="display:block;margin-top:8px;">
+            <input id="flagCheckbox" type="checkbox" onchange="toggleFlagQuest(this.checked)"> Chọn để thêm nhiệm vụ lá cờ
+        </label>
+        <b>Chuỗi hành động:</b>
+        <div id="sequence"></div>
+        <button onclick="restartLevel()">🔄 Chơi lại</button>
+        <button onclick="newLevel()">✨ Tạo màn mới</button>
+
+        <button onclick="deleteStep()">⌫ Xóa bước</button>
+        <p style="font-size:12px;margin-top:10px">
+            ⌨️ Phím ↑ ↓ ← → để nhập lệnh<br>
+            ␣ Space để chạy<br>
+            Q để nghe lại hướng dẫn âm thanh<br>
+            N để tạo màn mới<br>
+            Backspace để xóa tất cả lệnh<br>
+            Chúc bạn chơi vui vẻ!
+        </p>
+    </div>
+</div>
+
+<div id="overlay">
+    <div id="popup">
+        <h3 id="popupTitle"></h3>
+        <p id="popupText"></p>
+        <button onclick="restartLevel()">Chơi lại</button>
+        <button onclick="newLevel()">Tạo màn mới</button>
+    </div>
+</div>
+
+<script>
+    /* ===== CONSTANT ===== */
+    const GRID = 12;
+    const INNER_MIN = 1;
+    const INNER_MAX = 10;
+    const CELL = 80;
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    /* ===== STATE ===== */
+    let duck, obstacles, items, sequence, running=false;
+    // snapshots for restart (restore to level's initial state)
+    let initialDuck = null, initialObstacles = null, initialItems = null;
+    // flag quest state and snapshot
+    let flagQuestEnabled = false;
+    let flagBox = null; // {x,y}
+    let initialFlagBox = null;
+    // track if a loss occurred during execution (entering gray border or hitting obstacle)
+    let immediateLoss = false;
+    // interval id for the running sequence so we can cancel it on immediate loss
+    let runIntervalId = null;
+    // last timestamp (ms) when Q-triggered audio was played — used to throttle Q presses
+    let lastQPlayTime = 0;
+    let timer=0, timerId;
+    const seqDiv=document.getElementById("sequence");
+
+    /* ===== AUDIO ===== */
+    const audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+    function tone(f,d=0.25){
+        const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+        o.frequency.value=f;o.connect(g);g.connect(audioCtx.destination);
+        o.start();
+        g.gain.setValueAtTime(0.2,audioCtx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+d);
+        o.stop(audioCtx.currentTime+d);
+    }
+
+    // Play the level-start audio once (safe wrapper)
+    function playLevelStart(){
+        try{
+            const levelAudio = new Audio('be-hay-thu-thap-2-mon-qua.mp3');
+            levelAudio.play().catch(()=>{});
+        }catch(e){
+            // ignore playback errors (autoplay restrictions)
+        }
+    }
+
+    // Preload item images (place these files in project root)
+    const chestImg = new Image(), candyImg = new Image(), coinImg = new Image(), gemImg = new Image();
+    chestImg.src = 'treasure-chest.png';
+    candyImg.src = 'candy.png';
+    coinImg.src = 'coin.png';
+    gemImg.src = 'gem.png';
+    let chestImgLoaded = false, candyImgLoaded = false, coinImgLoaded = false, gemImgLoaded = false;
+    chestImg.onload = () => { chestImgLoaded = true; };
+    chestImg.onerror = () => { chestImgLoaded = false; };
+    candyImg.onload = () => { candyImgLoaded = true; };
+    candyImg.onerror = () => { candyImgLoaded = false; };
+    coinImg.onload = () => { coinImgLoaded = true; };
+    coinImg.onerror = () => { coinImgLoaded = false; };
+    gemImg.onload = () => { gemImgLoaded = true; };
+    gemImg.onerror = () => { gemImgLoaded = false; };
+
+    /* ===== LEVEL ===== */
+    function newLevel(){
+        sequence=[];
+        seqDiv.innerHTML="";
+        duck = spawnDuckOnBorder();
+        obstacles=[];
+        items=[];
+        immediateLoss = false;
+
+        // create flag if flag quest is enabled
+        if(flagQuestEnabled){
+            // pick a flag position inside the inner area that doesn't overlap obstacles/items/duck
+            const pickFlagPos = () => {
+                for(let attempts=0;attempts<200;attempts++){
+                    const fx = rand(INNER_MIN, INNER_MAX);
+                    const fy = rand(INNER_MIN, INNER_MAX);
+                    // don't pick duck position
+                    if(fx===duck.x && fy===duck.y) continue;
+                    // won't know obstacles/items yet but later we'll ensure no overlap by regenerating
+                    return {x:fx,y:fy};
+                }
+                return {x:INNER_MIN,y:INNER_MIN};
+            };
+            flagBox = pickFlagPos();
+        } else {
+            flagBox = null;
+        }
+
+        // base lists (can be extended later)
+        const obsTypesBase = ["tree","house"];
+        const itemTypesBase = ["chest","candy", "coin", "gem"];
+
+        // Start from bases
+        let obsTypes = obsTypesBase.slice();
+        let itemTypes = itemTypesBase.slice();
+
+        // Helper to enforce disjointness: prefer keeping obsTypes and remove overlaps from itemTypes
+        const makeDisjoint = (obsArr, itemsArr) => {
+            const obsSet = new Set(obsArr);
+            let items = itemsArr.filter(t => !obsSet.has(t));
+            if(items.length > 0) return [obsArr, items];
+
+            // try larger master list for items
+            const masterItemTypes = ["chest","candy","coin","gem"];
+            items = masterItemTypes.filter(t => !obsSet.has(t));
+            if(items.length > 0) return [obsArr, items];
+
+            // as a last resort, remove overlapping types from obs and recompute items
+            const itemsBaseSet = new Set(itemTypesBase);
+            const newObs = obsArr.filter(t => !itemsBaseSet.has(t));
+            const newObsSet = new Set(newObs.length ? newObs : obsArr);
+            items = itemTypesBase.filter(t => !newObsSet.has(t));
+            if(items.length > 0) return [newObs.length ? newObs : obsArr, items];
+
+            // final fallbacks
+            return [newObs.length ? newObs : obsArr, ["chest"]];
+        };
+
+        [obsTypes, itemTypes] = makeDisjoint(obsTypes, itemTypes);
+        // Guarantee non-empty
+        if(!obsTypes || obsTypes.length === 0) obsTypes = ["tree"];
+        if(!itemTypes || itemTypes.length === 0) itemTypes = ["chest"];
+        // Final enforce: remove any leftover overlap from itemTypes
+        const obsSetFinal = new Set(obsTypes);
+        itemTypes = itemTypes.filter(t => !obsSetFinal.has(t));
+        if(itemTypes.length === 0) itemTypes = ["chest"].filter(t => !obsSetFinal.has(t));
+        if(itemTypes.length === 0) itemTypes = ["coin"]; // guaranteed different from default obs
+
+        for(let i=0;i<6;i++){
+            obstacles.push({
+                x:rand(INNER_MIN,INNER_MAX),
+                y:rand(INNER_MIN,INNER_MAX),
+                type:obsTypes[rand(0,obsTypes.length-1)]
+            });
+        }
+        for(let i=0;i<3;i++){
+            items.push({
+                x:rand(INNER_MIN,INNER_MAX),
+                y:rand(INNER_MIN,INNER_MAX),
+                type:itemTypes[rand(0,itemTypes.length-1)],
+                collected:false
+            });
+        }
+        // ensure flag doesn't overlap obstacles or items; if it does, pick a new valid spot
+        if(flagQuestEnabled){
+            const occupied = (x,y)=>{
+                if(x===duck.x && y===duck.y) return true;
+                for(const o of obstacles) if(o.x===x&&o.y===y) return true;
+                for(const it of items) if(it.x===x&&it.y===y) return true;
+                return false;
+            };
+            // try to keep existing flagBox if set, otherwise pick new
+            let tries=0;
+            if(!flagBox) flagBox = {x:rand(INNER_MIN,INNER_MAX), y:rand(INNER_MIN,INNER_MAX)};
+            while(occupied(flagBox.x, flagBox.y) && tries<500){
+                flagBox = {x:rand(INNER_MIN,INNER_MAX), y:rand(INNER_MIN,INNER_MAX)};
+                tries++;
+            }
+        }
+        // Save a snapshot of the freshly generated level so restartLevel() can restore it
+        initialDuck = { ...duck };
+        initialObstacles = obstacles.map(o => ({ ...o }));
+        initialItems = items.map(it => ({ ...it }));
+        initialFlagBox = flagBox ? { ...flagBox } : null;
+        resetTimer();
+        hidePopup();
+        draw();
+    }
+
+    /* ===== SPAWN ===== */
+    function spawnDuckOnBorder(){
+        // place on one of the four borders but avoid corners
+        const side = rand(0,3);
+        if(side === 0) return { x: 0, y: rand(INNER_MIN, INNER_MAX) };          // left edge (not corner)
+        if(side === 1) return { x: GRID - 1, y: rand(INNER_MIN, INNER_MAX) }; // right edge (not corner)
+        if(side === 2) return { x: rand(INNER_MIN, INNER_MAX), y: 0 };         // top edge (not corner)
+        return { x: rand(INNER_MIN, INNER_MAX), y: GRID - 1 };                 // bottom edge (not corner)
+    }
+
+    /* ===== INPUT ===== */
+    document.addEventListener("keydown",e=>{
+        // Handle N key to start a new level immediately
+        if(e.key === "n" || e.key === "N"){
+            e.preventDefault();
+            newLevel();
+            return;
+        }
+        // Handle Q key to play the level-start audio, throttled to once per 3 seconds.
+        if(e.key==="q"||e.key==="Q"){
+            e.preventDefault();
+            const now = Date.now();
+            if(now - lastQPlayTime >= 3000){
+                lastQPlayTime = now;
+                playLevelStart();
+            }
+            return; // Q handled — don't process further
+        }
+        // If popup overlay is visible, allow Space to trigger "Tạo màn mới"
+        const overlay = document.getElementById("overlay");
+        const overlayVisible = overlay && getComputedStyle(overlay).display !== "none";
+        if(overlayVisible){
+            if(e.code==="Space"){
+                // start a new level (button "Tạo màn mới")
+                restartLevel();
+            }
+            // when popup is visible, ignore other inputs
+            return;
+        }
+
+        // Backspace deletes the last entered step (when not running)
+        if(e.key === "Backspace"){
+            // prevent browser from navigating back
+            e.preventDefault();
+            deleteStep();
+            return;
+        }
+
+        if(running) return;
+        if(e.key==="ArrowUp") addMove("U","⬆️");
+        if(e.key==="ArrowDown") addMove("D","⬇️");
+        if(e.key==="ArrowLeft") addMove("L","⬅️");
+        if(e.key==="ArrowRight") addMove("R","➡️");
+        if(e.code==="Space") startRun();
+    });
+
+    /* ===== DELETE STEP ===== */
+    // Note: cannot name function `delete` because `delete` is a JS operator/reserved word.
+    function deleteStep(){
+        const overlay = document.getElementById("overlay");
+        const overlayVisible = overlay && getComputedStyle(overlay).display !== "none";
+        if(overlayVisible) return; // don't allow deleting while popup shown
+        if(running) return; // don't allow while running
+        if(!sequence || sequence.length === 0) return;
+        // remove all commands from sequence array and clear visual list
+        sequence = [];
+        if(seqDiv) seqDiv.innerHTML = "";
+    }
+
+    function addMove(m,icon){
+        sequence.push(m);
+        const s=document.createElement("span");
+        s.textContent=icon;
+        seqDiv.appendChild(s);
+    }
+
+    /* ===== RUN ===== */
+    function startRun(){
+        if(sequence.length===0||running) return;
+        // reset immediateLoss at run start
+        immediateLoss = false;
+        running=true;
+        let i=0;
+        runIntervalId = setInterval(()=>{
+            if(i>=sequence.length){
+                clearInterval(runIntervalId);
+                runIntervalId = null;
+                running=false;
+                checkWin();
+                return;
+            }
+            moveDuck(sequence[i++]);
+        },500);
+    }
+
+    /* ===== MOVE ===== */
+    function moveDuck(d){
+        // move duck position
+        if(d==="U") duck.y--;
+        if(d==="D") duck.y++;
+        if(d==="L") duck.x--;
+        if(d==="R") duck.x++;
+
+        // đi vào viền xám là thua
+        if(duck.x===0||duck.y===0||duck.x===GRID-1||duck.y===GRID-1){
+            tone(120);
+            // Play the border collision sound once (file in project root)
+            try{
+                const borderAudio = new Audio('vit-di-vao-vung-xam.mp3');
+                // Some browsers require user interaction for audio; swallow play errors.
+                borderAudio.play().catch(()=>{});
+            }catch(e){
+                // ignore if Audio construction fails
+            }
+            // mark that an immediate loss occurred during execution
+            immediateLoss = true;
+            // stop the run interval immediately to prevent further moves
+            if(runIntervalId){
+                clearInterval(runIntervalId);
+                runIntervalId = null;
+            }
+            running = false;
+            lose("Vịt đi vào vùng viền xám!");
+            return;
+        }
+
+        // check obstacle collision
+        for(const o of obstacles){
+            if(o.x===duck.x&&o.y===duck.y){
+                tone(120);
+                // Play obstacle collision sound once (file in project root)
+                try{
+                    const hitAudio = new Audio('vit-dam-vao-chuong-ngai-vat.mp3');
+                    hitAudio.play().catch(()=>{});
+                }catch(e){
+                    // ignore if Audio construction/play fails
+                }
+                // mark that an immediate loss occurred during execution
+                immediateLoss = true;
+                // stop the run interval immediately to prevent further moves
+                if(runIntervalId){
+                    clearInterval(runIntervalId);
+                    runIntervalId = null;
+                }
+                running = false;
+                lose("Vịt đâm vào chướng ngại vật!");
+                return;
+            }
+        }
+
+        // check for item collection; if collected, play collect sound and suppress move sound
+        let collectedSomething = false;
+        for(const it of items){
+            if(!it.collected&&it.x===duck.x&&it.y===duck.y){
+                it.collected=true;
+                collectedSomething = true;
+                // collection sound (keep existing tone)
+                tone(880);
+            }
+        }
+
+        // play a short move sound only if nothing was collected and no immediate loss occurred
+        if(!collectedSomething){
+            // movement sound: slightly higher pitch and shorter duration
+            tone(600, 0.12);
+        }
+
+        draw();
+    }
+
+    /* ===== CHECK ===== */
+    function checkWin(){
+        // If a loss already occurred during execution (border/obstacle), don't play the 'incomplete' sound or re-show loss
+        if(immediateLoss) return;
+        const collectedCount = items.filter(i => i.collected).length;
+        if(flagQuestEnabled){
+            // Flag quest: require both minimum items and standing on the flag box
+            const onFlag = flagBox && duck && duck.x===flagBox.x && duck.y===flagBox.y;
+            if(collectedCount >= 2 && onFlag){
+                tone(1000);
+                win();
+                return;
+            }
+            // failure: play 'incomplete mission' sound and show appropriate message
+            try{
+                const sadAudio = new Audio('rat-tiec-ban-chua-hoan-thanh-nhiem-vu.mp3');
+                sadAudio.play().catch(()=>{});
+            }catch(e){ }
+            if(collectedCount < 2){
+                lose("Rất tiếc, bạn chưa hoàn thành nhiệm vụ!");
+            } else if(!onFlag){
+                lose("Rất tiếc, bạn chưa đứng tại vị trí lá cờ!");
+            } else {
+                lose("Rất tiếc, bạn chưa hoàn thành nhiệm vụ!");
+            }
+            return;
+        }
+
+        // Default (no flag quest): require minimum items
+        if(collectedCount >= 2){
+            tone(1000);
+            win();
+        } else {
+            // play 'incomplete mission' sound once (file in project root)
+            try{
+                const sadAudio = new Audio('rat-tiec-ban-chua-hoan-thanh-nhiem-vu.mp3');
+                sadAudio.play().catch(()=>{});
+            }catch(e){ }
+            lose("Rất tiếc, bạn chưa hoàn thành nhiệm vụ!");
+        }
+     }
+
+    /* ===== DRAW ===== */
+    function draw(){
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+
+        for(let y=0;y<GRID;y++){
+            for(let x=0;x<GRID;x++){
+                if(x===0||y===0||x===GRID-1||y===GRID-1){
+                    ctx.fillStyle="#cfd8dc";
+                } else {
+                    ctx.fillStyle="#e8fff1";
+                }
+                ctx.fillRect(x*CELL,y*CELL,CELL,CELL);
+                ctx.strokeStyle="#c8e6c9";
+                ctx.strokeRect(x*CELL,y*CELL,CELL,CELL);
+            }
+        }
+
+        // Draw numeric labels 1..10 along the edges (skip corners)
+        ctx.save();
+        ctx.fillStyle = '#455a64';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = Math.round(CELL * 0.4) + 'px sans-serif';
+        for(let i=1;i<=INNER_MAX;i++){
+            // top row (y=0) and bottom row (y=GRID-1)
+            const cx = i*CELL + CELL/2;
+            const cyTop = CELL/2;
+            const cyBottom = (GRID-1)*CELL + CELL/2;
+            ctx.fillText(String(i), cx, cyTop);
+            ctx.fillText(String(i), cx, cyBottom);
+
+            // left column (x=0) and right column (x=GRID-1)
+            const cy = i*CELL + CELL/2;
+            const cxLeft = CELL/2;
+            const cxRight = (GRID-1)*CELL + CELL/2;
+            ctx.fillText(String(i), cxLeft, cy);
+            ctx.fillText(String(i), cxRight, cy);
+        }
+        ctx.restore();
+
+        obstacles.forEach(o=>{
+            const cx=o.x*CELL+CELL/2,cy=o.y*CELL+CELL/2;
+            if(o.type==="tree"){
+                ctx.fillStyle="#4caf50";
+                ctx.beginPath();ctx.arc(cx,cy,26,0,Math.PI*2);ctx.fill();
+                ctx.fillStyle="#8d6e63";
+                ctx.fillRect(cx-6,cy+20,12,20);
+            }
+            if(o.type==="house"){
+                ctx.fillStyle="#ffcc80";
+                ctx.fillRect(cx-28,cy-10,56,40);
+                ctx.fillStyle="#e57373";
+                ctx.beginPath();
+                ctx.moveTo(cx-32,cy-10);
+                ctx.lineTo(cx,cy-40);
+                ctx.lineTo(cx+32,cy-10);
+                ctx.fill();
+            }
+            if(o.type==="car"){
+                ctx.fillStyle="#64b5f6";
+                ctx.fillRect(cx-30,cy-10,60,20);
+                ctx.fillStyle="#000";
+                ctx.beginPath();ctx.arc(cx-18,cy+12,6,0,Math.PI*2);ctx.fill();
+                ctx.beginPath();ctx.arc(cx+18,cy+12,6,0,Math.PI*2);ctx.fill();
+            }
+        });
+
+        // draw flag box if present
+        if(flagBox){
+            const fx = flagBox.x*CELL + CELL/2;
+            const fy = flagBox.y*CELL + CELL/2;
+            // draw a flag pole and flag
+            ctx.save();
+            ctx.fillStyle = '#6d4c41';
+            ctx.fillRect(fx-2, fy-20, 4, 40);
+            ctx.fillStyle = '#e53935';
+            ctx.beginPath();
+            ctx.moveTo(fx+2, fy-20);
+            ctx.lineTo(fx+22, fy-12);
+            ctx.lineTo(fx+2, fy-4);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+        }
+
+        items.forEach(it=>{
+            if(it.collected) return;
+            const cx=it.x*CELL+CELL/2,cy=it.y*CELL+CELL/2;
+            const imgSize = Math.round(CELL * 0.6); // 60% of cell
+            if(it.type==="chest"){
+                if(chestImgLoaded && chestImg.naturalWidth > 0){
+                    ctx.drawImage(chestImg, cx - imgSize/2, cy - imgSize/2, imgSize, imgSize);
+                } else {
+                    ctx.fillStyle="#ffb300";
+                    ctx.fillRect(cx - Math.round(imgSize/2), cy - Math.round(imgSize/2), imgSize, Math.round(imgSize*0.7));
+                }
+            } else if(it.type==="candy"){
+                if(candyImgLoaded && candyImg.naturalWidth > 0){
+                    ctx.drawImage(candyImg, cx - imgSize/2, cy - imgSize/2, imgSize, imgSize);
+                } else {
+                    ctx.fillStyle="#f06292";
+                    ctx.beginPath();ctx.arc(cx,cy,Math.round(imgSize/2.5),0,Math.PI*2);ctx.fill();
+                }
+            } else if(it.type==="coin"){
+                if(coinImgLoaded && coinImg.naturalWidth > 0){
+                    ctx.drawImage(coinImg, cx - imgSize/2, cy - imgSize/2, imgSize, imgSize);
+                } else {
+                    ctx.fillStyle="#ffd54f";ctx.beginPath();ctx.arc(cx,cy,Math.round(imgSize/2.5),0,Math.PI*2);ctx.fill();
+                    ctx.fillStyle="#fff8e1";ctx.beginPath();ctx.arc(cx,cy,Math.round(imgSize/6),0,Math.PI*2);ctx.fill();
+                }
+            } else if(it.type==="gem"){
+                if(gemImgLoaded && gemImg.naturalWidth > 0){
+                    ctx.drawImage(gemImg, cx - imgSize/2, cy - imgSize/2, imgSize, imgSize);
+                } else {
+                    const r = Math.round(imgSize/2.2);
+                    ctx.fillStyle="#7c4dff";
+                    ctx.beginPath();
+                    ctx.moveTo(cx,cy - r);
+                    ctx.lineTo(cx + r, cy);
+                    ctx.lineTo(cx, cy + r);
+                    ctx.lineTo(cx - r, cy);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+            }
+         });
+
+        // duck
+        const dx=duck.x*CELL+CELL/2,dy=duck.y*CELL+CELL/2;
+        ctx.fillStyle="#ffeb3b";
+        ctx.beginPath();ctx.arc(dx,dy,26,0,Math.PI*2);ctx.fill();
+        ctx.fillStyle="#ff9800";
+        ctx.beginPath();ctx.arc(dx+22,dy,10,0,Math.PI*2);ctx.fill();
+        ctx.fillStyle="#000";
+        ctx.beginPath();ctx.arc(dx+6,dy-8,3,0,Math.PI*2);ctx.fill();
+    }
+
+    /* ===== TIMER ===== */
+    function resetTimer(){
+        clearInterval(timerId);
+        timer=0;
+        document.getElementById("time").innerText=0;
+        timerId=setInterval(()=>{
+            timer++;
+            document.getElementById("time").innerText=timer;
+        },1000);
+    }
+
+    /* ===== POPUP ===== */
+    function win(){
+        clearInterval(timerId);
+        // Play the victory sound once (file in project root). Swallow play errors (autoplay restrictions).
+        try{
+            const winAudio = new Audio('chuc-mung-ban-da-hoan-thanh-nhiem-vu.mp3');
+            winAudio.play().catch(()=>{});
+        }catch(e){
+            // ignore if Audio construction/play fails
+        }
+        showPopup("🎉 Chiến thắng!","Bạn đã hoàn thành nhiệm vụ!");
+    }
+    function lose(msg){
+        clearInterval(timerId);
+        showPopup("❌ Thua rồi!",msg);
+    }
+    function showPopup(t,txt){
+        document.getElementById("popupTitle").innerText=t;
+        document.getElementById("popupText").innerText=txt;
+        document.getElementById("overlay").style.display="flex";
+    }
+    function hidePopup(){
+        document.getElementById("overlay").style.display="none";
+    }
+
+    /* ===== RESTART ===== */
+    function restartLevel(){
+        // Restore the last-generated level initial state (do not generate a new random level)
+        if(initialDuck && initialObstacles && initialItems){
+            // restore deep copies
+            duck = { ...initialDuck };
+            obstacles = initialObstacles.map(o => ({ ...o }));
+            items = initialItems.map(it => ({ ...it }));
+            flagBox = initialFlagBox ? { ...initialFlagBox } : null;
+            sequence = [];
+            seqDiv.innerHTML = "";
+            running = false;
+            immediateLoss = false;
+            resetTimer();
+            hidePopup();
+            draw();
+            return;
+        }
+        // Fallback: if no snapshot exists (first load), generate a new level
+        newLevel();
+    }
+
+    // Toggle flag quest when checkbox changes
+    function toggleFlagQuest(checked){
+        flagQuestEnabled = !!checked;
+        // update mission text
+        const missionDiv = document.querySelector('.mission');
+        if(flagQuestEnabled) missionDiv.innerText = 'Nhiệm vụ: Bé hãy thu thập 2 món quà 🎁 và di chuyển tới vị trí lá cờ nhé.';
+        else missionDiv.innerText = 'Nhiệm vụ: Bé hãy thu thập 2 món quà 🎁 trong sân trường nhé.';
+    }
+
+    function rand(min,max){return Math.floor(Math.random()*(max-min+1))+min;}
+
+    /* ===== START ===== */
+    newLevel();
+</script>
+
+<!--
+HƯỚNG DẪN:
+1. Tạo file index.html và dán toàn bộ nội dung
+2. Mở bằng Chrome / Edge để chơi offline
+3. Con vịt bắt đầu ở ô viền màu xám
+4. Dùng phím mũi tên để nhập lệnh
+5. Nhấn Space để cho vịt đi vào vùng xanh
+-->
