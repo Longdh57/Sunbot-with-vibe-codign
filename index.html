@@ -223,7 +223,7 @@
             if(items.length > 0) return [obsArr, items];
 
             // try larger master list for items
-            const masterItemTypes = ["chest","candy","coin","gem"];
+            const masterItemTypes = ["chest","candy","gem"];
             items = masterItemTypes.filter(t => !obsSet.has(t));
             if(items.length > 0) return [obsArr, items];
 
@@ -248,19 +248,55 @@
         if(itemTypes.length === 0) itemTypes = ["chest"].filter(t => !obsSetFinal.has(t));
         if(itemTypes.length === 0) itemTypes = ["coin"]; // guaranteed different from default obs
 
-        for(let i=0;i<6;i++){
+        // Generate 11 unique positions inside the inner 10x10 grid (INNER_MIN..INNER_MAX)
+        // Exclude the duck position and, if flagQuest enabled and flagBox is already set, exclude flagBox.
+        const uniquePositions = [];
+        const posSet = new Set();
+        const keyFor = (x,y) => `${x},${y}`;
+        const isForbidden = (x,y) => {
+            if(duck && duck.x===x && duck.y===y) return true;
+            if(flagQuestEnabled && flagBox && flagBox.x===x && flagBox.y===y) return true;
+            return false;
+        };
+        // attempt until we gather 11 unique positions or reach safety limit
+        let attempts = 0;
+        while(uniquePositions.length < 11 && attempts < 10000){
+            const x = rand(INNER_MIN, INNER_MAX);
+            const y = rand(INNER_MIN, INNER_MAX);
+            const k = keyFor(x,y);
+            attempts++;
+            if(posSet.has(k)) continue;
+            if(isForbidden(x,y)) continue;
+            posSet.add(k);
+            uniquePositions.push({x,y});
+        }
+        // If for some reason we couldn't collect 11 (very unlikely), fill remaining deterministically
+        for(let yy=INNER_MIN; uniquePositions.length < 11 && yy<=INNER_MAX; yy++){
+            for(let xx=INNER_MIN; uniquePositions.length < 11 && xx<=INNER_MAX; xx++){
+                const k = keyFor(xx,yy);
+                if(posSet.has(k)) continue;
+                if(isForbidden(xx,yy)) continue;
+                posSet.add(k);
+                uniquePositions.push({x:xx,y:yy});
+            }
+        }
+
+        // Assign first 7 positions to obstacles and next 4 to items
+        for(let i=0;i<7 && i<uniquePositions.length;i++){
+            const p = uniquePositions[i];
             obstacles.push({
-                x:rand(INNER_MIN,INNER_MAX),
-                y:rand(INNER_MIN,INNER_MAX),
-                type:obsTypes[rand(0,obsTypes.length-1)]
+                x: p.x,
+                y: p.y,
+                type: obsTypes[rand(0, obsTypes.length-1)]
             });
         }
-        for(let i=0;i<3;i++){
+        for(let i=7;i<11 && i<uniquePositions.length;i++){
+            const p = uniquePositions[i];
             items.push({
-                x:rand(INNER_MIN,INNER_MAX),
-                y:rand(INNER_MIN,INNER_MAX),
-                type:itemTypes[rand(0,itemTypes.length-1)],
-                collected:false
+                x: p.x,
+                y: p.y,
+                type: itemTypes[rand(0, itemTypes.length-1)],
+                collected: false
             });
         }
         // ensure flag doesn't overlap obstacles or items; if it does, pick a new valid spot
@@ -397,7 +433,7 @@
             tone(120);
             // Play the border collision sound once (file in project root)
             try{
-                const borderAudio = new Audio('vit-di-vao-vung-xam.mp3');
+                const borderAudio = new Audio('oi-vit-di-ra-ngoai-roi.mp3');
                 // Some browsers require user interaction for audio; swallow play errors.
                 borderAudio.play().catch(()=>{});
             }catch(e){
@@ -411,7 +447,7 @@
                 runIntervalId = null;
             }
             running = false;
-            lose("Vịt đi vào vùng viền xám!");
+            lose("Ôi!. Vịt ra ngoài rồi!");
             return;
         }
 
